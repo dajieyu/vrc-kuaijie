@@ -1,1 +1,1 @@
-{"name":"VRC快捷"}
+{"modules":["block_exit_when_debug","chinese_module","simple_debug_helper"],"name":"VRC快捷","packageName":"myapp.vrckuaijie","theme":"Default_Light.json","userPermission":["INTERNET","ACCESS_NETWORK_STATE"],"versionCode":48,"versionName":"0.0.48"}
