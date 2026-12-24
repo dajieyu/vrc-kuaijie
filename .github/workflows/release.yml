@@ -1,0 +1,24 @@
+name: Create v0.0.48 Release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  release:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create release with APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view v0.0.48 >/dev/null 2>&1; then
+            echo "release exists"
+            exit 0
+          fi
+          gh release create v0.0.48 "release/VRC快捷_0.0.48.APK#VRC快捷_0.0.48.APK" \
+            --title "VRC快捷 v0.0.48" \
+            --notes "修复 0.0.47 精简时误删 drawableTop 导致的启动崩溃，并完成代码精简与体积优化。
+完整 Lua 源码见 src/，Fusion App 工程包见 release/VRC快捷_0.0.48.fap。"
