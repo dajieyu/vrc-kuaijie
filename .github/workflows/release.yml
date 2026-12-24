@@ -6,19 +6,37 @@ permissions:
   contents: write
 jobs:
   release:
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Create release with APK
+      - name: Create release and upload APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view v0.0.48 >/dev/null 2>&1; then
-            echo "release exists"
-            exit 0
-          fi
-          gh release create v0.0.48 "release/VRC快捷_0.0.48.APK#VRC快捷_0.0.48.APK" \
-            --title "VRC快捷 v0.0.48" \
-            --notes "修复 0.0.47 精简时误删 drawableTop 导致的启动崩溃，并完成代码精简与体积优化。
-完整 Lua 源码见 src/，Fusion App 工程包见 release/VRC快捷_0.0.48.fap。"
+          python3 - <<'PYCODE'
+          import os, json, urllib.request, urllib.parse
+          api = "https://api.github.com/repos/dajieyu/vrc-kuaijie"
+          token = os.environ["GH_TOKEN"]
+          def req(method, url, data=None, ctype="application/json"):
+              headers = {"Authorization": "Bearer " + token,
+                         "Accept": "application/vnd.github+json",
+                         "Content-Type": ctype, "User-Agent": "release-bot"}
+              r = urllib.request.Request(url, data=data, method=method, headers=headers)
+              with urllib.request.urlopen(r, timeout=60) as resp:
+                  return json.loads(resp.read().decode())
+          try:
+              rel = req("GET", api + "/releases/tags/v0.0.48")
+              print("release exists")
+          except Exception:
+              rel = req("POST", api + "/releases", json.dumps({
+                  "tag_name": "v0.0.48",
+                  "name": "VRC快捷 v0.0.48",
+                  "body": "修复 0.0.47 精简时误删 drawableTop 导致的启动崩溃，并完成代码精简与体积优化。完整 Lua 源码见 src/，Fusion App 工程包见 release/VRC快捷_0.0.48.fap。",
+                  "draft": False, "prerelease": False
+              }).encode())
+          name = "VRC快捷_0.0.48.APK"
+          apk = open("release/" + name, "rb").read()
+          url = rel["upload_url"].split("{")[0] + "?name=" + urllib.parse.quote(name)
+          req("POST", url, apk, "application/vnd.android.package-archive")
+          print("uploaded", len(apk))
+          PYCODE
