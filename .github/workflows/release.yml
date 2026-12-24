@@ -23,7 +23,8 @@ jobs:
                          "Content-Type": ctype, "User-Agent": "release-bot"}
               r = urllib.request.Request(url, data=data, method=method, headers=headers)
               with urllib.request.urlopen(r, timeout=60) as resp:
-                  return json.loads(resp.read().decode())
+                  raw = resp.read().decode()
+                  return json.loads(raw) if raw.strip() else {}
           try:
               rel = req("GET", api + "/releases/tags/v0.0.48")
           except Exception:
