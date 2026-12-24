@@ -26,17 +26,17 @@ jobs:
                   return json.loads(resp.read().decode())
           try:
               rel = req("GET", api + "/releases/tags/v0.0.48")
-              print("release exists")
           except Exception:
               rel = req("POST", api + "/releases", json.dumps({
-                  "tag_name": "v0.0.48",
-                  "name": "VRC快捷 v0.0.48",
+                  "tag_name": "v0.0.48", "name": "VRC快捷 v0.0.48",
                   "body": "修复 0.0.47 精简时误删 drawableTop 导致的启动崩溃，并完成代码精简与体积优化。完整 Lua 源码见 src/，Fusion App 工程包见 release/VRC快捷_0.0.48.fap。",
                   "draft": False, "prerelease": False
               }).encode())
-          name = "VRC快捷_0.0.48.APK"
-          apk = open("release/" + name, "rb").read()
+          for a in rel.get("assets", []):
+              req("DELETE", a["url"])
+          name = "VRCKuaijie_0.0.48.apk"
+          apk = open("release/VRC快捷_0.0.48.APK", "rb").read()
           url = rel["upload_url"].split("{")[0] + "?name=" + urllib.parse.quote(name)
           req("POST", url, apk, "application/vnd.android.package-archive")
-          print("uploaded", len(apk))
+          print("uploaded", name, len(apk))
           PYCODE
