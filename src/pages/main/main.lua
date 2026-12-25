@@ -349,6 +349,37 @@ local function addIcon(parent, name, sizeDp, colorHex)
   return iv
 end
 
+-- 兼容 shouldOverrideUrlLoading 的两种重载：
+-- API<24 传入 String；API≥24 传入 WebResourceRequest，需经 getUrl() 取真实地址
+local function navUrlOf(target)
+  if type(target) == "string" then return target end
+  local ok, u = pcall(function()
+    local uri = target.getUrl()
+    if not uri then return nil end
+    local s = uri.toString()
+    return s and tostring(s) or tostring(uri)
+  end)
+  if ok and type(u) == "string" then return u end
+  return tostring(target or "")
+end
+
+-- 子框架（iframe）导航不应被主框架策略拦截
+local function navIsMainFrame(target)
+  if type(target) == "string" then return true end
+  local ok, mf = pcall(function() return target.isForMainFrame() end)
+  if ok then return mf ~= false end
+  return true
+end
+
+-- 提取 WebView 加载错误码，便于定位无网络/证书/明文等问题
+local function errCodeOf(error)
+  if type(error) == "number" then return tostring(error) end
+  local ok, code = pcall(function() return error.getErrorCode() end)
+  if ok and code ~= nil then return tostring(code) end
+  return ""
+end
+
+local openLocalBrowser, closeLocalBrowser
 local function openUrl(url)
   if openLocalBrowser then
     openLocalBrowser(url)
@@ -358,11 +389,64 @@ local function openUrl(url)
 end
 
 local function openExternalBrowser(url)
-  local ok = pcall(function()
-    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+  url = tostring(url or "")
+  if url == "" then return end
+  local lower = string.lower(url)
+  if string.sub(lower, 1, 7) ~= "http://" and string.sub(lower, 1, 8) ~= "https://" then return end
+  local uri = Uri.parse(url)
+  local action = "android.intent.action.VIEW"
+  local newTask = 0x10000000
+  -- 枚举系统可打开网页的浏览器，显式指定包名跳转：
+  -- 避免 play.google.com 被应用商店抢占，或隐式 Intent 无匹配导致点击无反应
+  local browserPkg = nil
+  pcall(function()
+    local pm = activity.getPackageManager()
+    local probe = Intent(action, Uri.parse("https://example.com"))
+    probe.addCategory("android.intent.category.BROWSABLE")
+    local list = pm.queryIntentActivities(probe, 0)
+    local preferred = {
+      "com.android.chrome", "com.google.android.apps.chrome",
+      "com.miui.browser", "com.android.browser",
+      "com.microsoft.emmx", "org.mozilla.firefox",
+      "com.brave.browser", "com.kiwibrowser.browser",
+      "com.tencent.mtt", "com.qb.", "mark.via", "com.opera.browser"
+    }
+    local n = list.size()
+    for _, pref in ipairs(preferred) do
+      for i = 0, n - 1 do
+        local pkg = tostring(list.get(i).activityInfo.packageName)
+        if string.find(string.lower(pkg), pref, 1, true) then
+          browserPkg = pkg
+          break
+        end
+      end
+      if browserPkg then break end
+    end
+    if not browserPkg and n > 0 then
+      browserPkg = tostring(list.get(0).activityInfo.packageName)
+    end
   end)
+  local ok = false
+  if browserPkg then
+    ok = pcall(function()
+      local it = Intent(action, uri)
+      it.setPackage(browserPkg)
+      it.addFlags(newTask)
+      activity.startActivity(it)
+    end)
+  end
   if not ok then
-    Toast.makeText(activity, "未找到可打开该链接的浏览器", Toast.LENGTH_SHORT).show()
+    ok = pcall(function()
+      local it = Intent(action, uri)
+      it.addCategory("android.intent.category.BROWSABLE")
+      it.addFlags(newTask)
+      activity.startActivity(it)
+    end)
+  end
+  if not ok then
+    pcall(function()
+      activity.startActivity(Intent.createChooser(Intent(action, uri), "选择浏览器打开"))
+    end)
   end
 end
 
@@ -375,8 +459,6 @@ end
 local selectTab
 -- 本地详情页导航（后面定义）
 local openDetail, goBackLocal
--- 应用内置浏览器（后面定义）
-local openLocalBrowser, closeLocalBrowser
 -- 更新弹窗与代理设置（后面定义）
 local closeUpdateDialog, checkForUpdate
 local closeNoticeDialog, showNoticeDialog, maybeShowNoticeDialog
@@ -590,8 +672,8 @@ end
 
 -- ===== 版本 & 更新检查配置 =====
 -- 发布新版本时，这两个值与 app.json 同步修改
-local APP_VERSION_CODE = 48
-local APP_VERSION_NAME = "0.0.48"
+local APP_VERSION_CODE = 63
+local APP_VERSION_NAME = "0.0.63"
 -- 版本清单 JSON 地址；留空则不联网检查。格式：
 -- {"versionCode":39,"versionName":"0.0.39","changelog":"更新内容","url":"https://下载地址"}
 -- GitHub raw 示例：https://raw.githubusercontent.com/你的用户名/你的仓库/main/update.json
@@ -1120,16 +1202,8 @@ local function buildDetailTopBar(item, group, currentUrlGetter, opts)
       drawable("#00000000", 100),
       drawable("#FFFFFFFF", 100)))
     btn.setContentDescription(desc)
-    addIcon(btn, iconName, 22, C.onSurface)
+    addIcon(btn, iconName, 21, C.onSurface)
     return btn
-  end
-
-  local function currentUrl()
-    if currentUrlGetter then
-      local u = currentUrlGetter()
-      if u and u ~= "" then return u end
-    end
-    return item.url
   end
 
   local back = iconButton("arrow_back", "返回")
@@ -1170,15 +1244,13 @@ local function buildDetailTopBar(item, group, currentUrlGetter, opts)
   local openBrowserBtn = iconButton("open_in_new", "用浏览器打开")
   bar.addView(openBrowserBtn, LinearLayout.LayoutParams(dp(42), dp(42)))
   openBrowserBtn.onClick = function()
-    local u = currentUrl()
-    if u and u ~= "" then openExternalBrowser(u) end
+    openExternalBrowser(item.url)
   end
 
   local copyBtn = iconButton("content_copy", "复制链接")
   bar.addView(copyBtn, LinearLayout.LayoutParams(dp(42), dp(42)))
   copyBtn.onClick = function()
-    local u = currentUrl()
-    if u and u ~= "" then copyText(u) end
+    copyText(item.url)
   end
 
   return bar
@@ -1189,12 +1261,7 @@ local function buildDetailPage(item, group, opts)
   page.setOrientation(1)
   page.setBackgroundColor(Color.parseColor(C.surface))
 
-  local currentWeb = nil
   local function getCurrentUrl()
-    if currentWeb then
-      local u = currentWeb.getUrl()
-      if u and u ~= "" then return u end
-    end
     return item.url
   end
 
@@ -1242,7 +1309,7 @@ local function buildDetailPage(item, group, opts)
   head.addView(hcol, hclp)
 
   local htitle = TextView(activity)
-  htitle.setText(item.title)
+  htitle.setText((opts and opts.heroTitle) or item.title)
   htitle.setTextSize(22)
   htitle.setTextColor(Color.parseColor(C.onSurface))
   htitle.getPaint().setFakeBoldText(true)
@@ -1281,150 +1348,14 @@ local function buildDetailPage(item, group, opts)
   glp.leftMargin = dp(8)
   meta.addView(gname, glp)
 
-  -- 网页内容：直接在二级页内访问
-  addSectionHeader(content, "网页内容", "#" .. item.color)
-  local webCard = makeCard(20)
-  content.addView(webCard, LinearLayout.LayoutParams(-1, -2))
-
-  local webInner = LinearLayout(activity)
-  webInner.setOrientation(1)
-  webCard.addView(webInner, FrameLayout.LayoutParams(-1, -2))
-
-  local progress = ProgressBar(activity, nil, R.attr.progressBarStyleHorizontal)
-  progress.setMax(100)
-  progress.setProgress(0)
-  progress.setVisibility(View.GONE)
-  pcall(function()
-    progress.setProgressTintList(ColorStateList.valueOf(Color.parseColor(C.primary)))
-  end)
-  webInner.addView(progress, LinearLayout.LayoutParams(-1, dp(3)))
-
-  -- 视口裁切：扩大 WebView 视口并偏移，让网页自带的顶部/底部固定工具栏落在裁切框之外
-  -- （腾讯文档等把「APP内打开/登录」与底部编辑条 fixed 在视口上下边缘，不依赖 JS 即可隐藏）
-  local VIEW_H = dp(420)
-  local TOP_CUT = dp(46)
-  local BOTTOM_CUT = dp(76)
-  local webClip = FrameLayout(activity)
-  webClip.setClipChildren(true)
-  webClip.setClipToPadding(true)
-  webInner.addView(webClip, LinearLayout.LayoutParams(-1, VIEW_H))
-
-  local web = WebView(activity)
-  web.setBackgroundColor(Color.parseColor(C.surface))
-  local wlp = FrameLayout.LayoutParams(-1, math.floor(VIEW_H + TOP_CUT + BOTTOM_CUT))
-  wlp.topMargin = -math.floor(TOP_CUT)
-  webClip.addView(web, wlp)
-  -- 让网页内容在详情页内独立上下滑动：触摸网页时禁止外层 ScrollView 拦截事件
-  pcall(function()
-    web.setVerticalScrollBarEnabled(true)
-    web.setHorizontalScrollBarEnabled(false)
-    web.setOnTouchListener({
-      onTouch = function(v, event)
-        pcall(function()
-          local parent = v.getParent()
-          while parent do
-            parent.requestDisallowInterceptTouchEvent(true)
-            parent = parent.getParent()
-          end
-        end)
-        return false
-      end,
-    })
-  end)
-  currentWeb = web
-  activeWebView = web
-
-  local settings = web.getSettings()
-  settings.setJavaScriptEnabled(true)
-  settings.setDomStorageEnabled(true)
-  settings.setDatabaseEnabled(true)
-  settings.setSupportZoom(true)
-  settings.setBuiltInZoomControls(true)
-  settings.setDisplayZoomControls(false)
-  settings.setUseWideViewPort(true)
-  settings.setLoadWithOverviewMode(true)
-  pcall(function() settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW) end)
-  settings.setUserAgentString(settings.getUserAgentString() .. " VRCKuaijie/" .. APP_VERSION_NAME)
-
-  pcall(function()
-    local cookies = CookieManager.getInstance()
-    cookies.setAcceptCookie(true)
-    cookies.setAcceptThirdPartyCookies(web, true)
-  end)
-
-  -- 高优先级 CSS 覆盖 + 视口 meta 调整 + 贴顶/贴底工具栏打标隐藏
-  local INJECT_JS = [=[(function(){if(window.__vrcCleanReady)return;window.__vrcCleanReady=1;var CSS='html,body{margin:0!important;padding:0!important}.vrc-hide-bar{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;max-height:0!important;padding:0!important;margin:0!important;border:0!important;opacity:0!important;pointer-events:none!important;overflow:hidden!important}body>header,body>footer,[class*="toolbar"],[class*="tool-bar"],[class*="bottombar"],[class*="bottom-bar"],[class*="topbar"],[class*="top-bar"],[class*="app-open"],[class*="download-bar"]{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;opacity:0!important;pointer-events:none!important;overflow:hidden!important}';var st=document.getElementById('vrc-clean-css');if(!st){st=document.createElement('style');st.id='vrc-clean-css';(document.head||document.documentElement).appendChild(st);}if(st.textContent!==CSS){st.textContent=CSS;}var W=window.innerWidth||document.documentElement.clientWidth;var H=window.innerHeight||document.documentElement.clientHeight;var roots=[document];try{var all=document.querySelectorAll('*');for(var a=0;a<all.length;a++){if(all[a].shadowRoot)roots.push(all[a].shadowRoot);}}catch(e){}var kw=['APP\u5185\u6253\u5F00','\u767B\u5F55\u817E\u8BAF\u6587\u6863','\u5728APP\u5185\u6253\u5F00'];function addHideClass(p){for(var k=0;k<6&&p&&p.parentElement;k++){var pr;try{pr=p.getBoundingClientRect();}catch(ex){break;}if(pr.width>W*0.4&&pr.height>0&&pr.height<190){var cn=p.className||'';if(typeof cn==='string'&&cn.indexOf('vrc-hide-bar')<0){if(cn){p.className=cn+' vrc-hide-bar';}else{p.className='vrc-hide-bar';}}return;}p=p.parentElement;}}function scan(root){var els=root.querySelectorAll('*');for(var i=0;i<els.length;i++){var e=els[i];if(!e.getBoundingClientRect||e.id==='vrc-clean-css')continue;var r;try{r=e.getBoundingClientRect();}catch(ex){continue;}if(r.width<1||r.height<1||r.height>190)continue;var top=r.top<=14&&r.bottom<210;var bot=r.bottom>=H-14&&r.top>H-210;if(!top&&!bot)continue;var cs;try{cs=window.getComputedStyle(e);}catch(ex){continue;}if(!cs)continue;var pos=cs.position;var hit=(pos==='fixed'||pos==='sticky'||pos==='absolute')||e.tagName==='HEADER'||e.tagName==='FOOTER';if(!hit){var t=(e.innerText||e.textContent||'').trim();if(t.length<=40){for(var q=0;q<kw.length;q++){if(t.indexOf(kw[q])>=0||t==='AI'){hit=true;break;}}}}if(hit)addHideClass(e);}}function run(){for(var j=0;j<roots.length;j++){try{scan(roots[j]);}catch(e){}}}run();var ds=[200,600,1200,2000,3200,5000];for(var d=0;d<ds.length;d++){(function(ms){setTimeout(run,ms);})(ds[d]);}try{var mo=new MutationObserver(function(){if(!window.__vrcPending){window.__vrcPending=1;setTimeout(function(){window.__vrcPending=0;run();},120);}});mo.observe(document.documentElement||document.body,{childList:true,subtree:true});}catch(e){}})();]=]
-
-  local runInjectCss = function(view)
-    -- 仅用 evaluateJavascript：不会触发导航，避免打断页面加载导致 ERR_CACHE_MISS
-    pcall(function() view.evaluateJavascript(INJECT_JS, nil) end)
-  end
-
-  local detailClient = {
-    shouldOverrideUrlLoading = function(view, target)
-      target = tostring(target or "")
-      local lower = string.lower(target)
-      if string.sub(lower, 1, 11) == "javascript:" then return false end
-      if string.sub(lower, 1, 7) == "http://" or string.sub(lower, 1, 8) == "https://" then
-        pcall(function() view.loadUrl(target) end)
-        return true
-      end
-      Toast.makeText(activity, "仅支持 HTTP/HTTPS 网页链接", Toast.LENGTH_SHORT).show()
-      return true
-    end,
-    onPageStarted = function(view, target, favicon)
-      pcall(function() progress.setVisibility(View.VISIBLE) end)
-      pcall(function() progress.setProgress(0) end)
-    end,
-    onPageFinished = function(view, target)
-      pcall(function() progress.setVisibility(View.GONE) end)
-      runInjectCss(view)
-      pcall(function()
-        view.postDelayed(Runnable{
-          run = function() runInjectCss(view) end,
-        }, 1200)
-      end)
-    end,
-    onReceivedHttpAuthRequest = function(view, handler, host, realm)
-      local cfg = readProxyConfig()
-      if cfg and cfg.enabled and cfg.host ~= "" and string.find(tostring(host), cfg.host, 1, true) then
-        handler.proceed(cfg.username, cfg.password)
-      else
-        handler.cancel()
-      end
-    end,
-    onReceivedError = function(view, request, error)
-      local mainFrame = false
-      pcall(function() mainFrame = request.isForMainFrame() end)
-      if mainFrame then
-        pcall(function() progress.setVisibility(View.GONE) end)
-        Toast.makeText(activity, "页面加载失败，请检查网络或代理设置", Toast.LENGTH_SHORT).show()
-      end
-    end,
-  }
-  if not pcall(function() web.setWebViewClient(detailClient) end) then
-    pcall(function() web.setWebViewClient(WebViewClient()) end)
-  end
-
-  local detailChrome = {
-    onProgressChanged = function(view, newProgress)
-      if newProgress >= 100 then
-        pcall(function() progress.setVisibility(View.GONE) end)
-      else
-        pcall(function()
-          progress.setVisibility(View.VISIBLE)
-          progress.setProgress(newProgress)
-        end)
-      end
-    end,
-  }
-  if not pcall(function() web.setWebChromeClient(detailChrome) end) then
-    pcall(function() web.setWebChromeClient(WebChromeClient()) end)
-  end
-
-  applyWebViewProxy(readProxyConfig(), function()
-    if currentWeb == web then pcall(function() web.loadUrl(item.url) end) end
-  end)
+  local tipTv = TextView(activity)
+  tipTv.setText("点击右上角图标跳转或复制")
+  tipTv.setTextSize(12)
+  tipTv.setTextColor(Color.parseColor(C.onSurfaceVar))
+  tipTv.setGravity(Gravity.CENTER)
+  local tiplp = LinearLayout.LayoutParams(-1, -2)
+  tiplp.topMargin = dp(16)
+  content.addView(tipTv, tiplp)
 
   -- 带联系方式的入口（代注册 QQ联系）：底部保留一行，右侧提供跳转浏览器/复制链接
   if item.contactUrl then
@@ -1491,40 +1422,7 @@ local function buildDetailPage(item, group, opts)
     end)
 
     ctRow.onClick = function()
-      if openUrl then openUrl(item.contactUrl) end
-    end
-  else
-    -- 同组其他入口（单击进入对应详情页并在页内访问链接）
-    local others = nil
-    for _, it in ipairs(group.items) do
-      if it ~= item then
-        others = others or {}
-        others[#others + 1] = it
-      end
-    end
-
-    if others then
-      addSectionHeader(content, "同组入口", "#" .. group.color)
-      local relCard = makeCard(20)
-      content.addView(relCard, LinearLayout.LayoutParams(-1, -2))
-
-      local relInner = LinearLayout(activity)
-      relInner.setOrientation(1)
-      relCard.addView(relInner, FrameLayout.LayoutParams(-1, -2))
-
-      local prev = nil
-      for _, it in ipairs(others) do
-        if prev then
-          local div = View(activity)
-          div.setBackgroundColor(Color.parseColor(C.divider))
-          local dlp = LinearLayout.LayoutParams(-1, dp(1))
-          dlp.leftMargin = dp(72)
-          relInner.addView(div, dlp)
-        end
-        local row = buildRow(it, group, true)
-        relInner.addView(row, LinearLayout.LayoutParams(-1, -2))
-        prev = it
-      end
+      openExternalBrowser(item.contactUrl)
     end
   end
 
@@ -1869,6 +1767,12 @@ applyWebViewProxy = function(cfg, done)
     end)
   end
 
+  -- 未启用代理时直接走系统网络，不触碰 ProxyController，避免重启网络栈打断网页加载
+  if not (cfg and cfg.enabled and cfg.host ~= "") then
+    finish()
+    return
+  end
+
   local started = false
   pcall(function()
     -- AndroidX WebKit 在部分 Fusion App 运行时中可用；不可用时静默回退系统网络
@@ -1882,15 +1786,10 @@ applyWebViewProxy = function(cfg, done)
       execute = function(command) command.run() end,
     }
     local listener = Runnable{ run = function() finish() end }
-    if cfg.enabled and cfg.host ~= "" then
-      local builder = ProxyConfig.Builder()
-      builder.addProxyRule("http://" .. cfg.host .. ":" .. cfg.port)
-      controller.setProxyOverride(builder.build(), executor, listener)
-      started = true
-    else
-      controller.clearProxyOverride(executor, listener)
-      started = true
-    end
+    local builder = ProxyConfig.Builder()
+    builder.addProxyRule("http://" .. cfg.host .. ":" .. cfg.port)
+    controller.setProxyOverride(builder.build(), executor, listener)
+    started = true
   end)
   if not started then finish() end
 end
@@ -2006,21 +1905,24 @@ openLocalBrowser = function(url)
     settings.setDisplayZoomControls(false)
     settings.setUseWideViewPort(true)
     settings.setLoadWithOverviewMode(true)
-    pcall(function() settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW) end)
+    -- 强制走网络、不依赖缓存，从根源规避 net::ERR_CACHE_MISS（-303）
+    pcall(function() settings.setCacheMode(WebSettings.LOAD_NO_CACHE) end)
+    pcall(function() settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) end)
     settings.setUserAgentString(settings.getUserAgentString() .. " VRCKuaijie/" .. APP_VERSION_NAME)
 
     pcall(function()
       local cookies = CookieManager.getInstance()
       cookies.setAcceptCookie(true)
       cookies.setAcceptThirdPartyCookies(web, true)
+      cookies.flush()
     end)
 
     local function keepInside(view, target)
-      target = tostring(target or "")
-      local targetLower = string.lower(target)
+      if not navIsMainFrame(target) then return false end
+      local url = navUrlOf(target)
+      local targetLower = string.lower(url)
       if string.sub(targetLower, 1, 7) == "http://" or string.sub(targetLower, 1, 8) == "https://" then
-        view.loadUrl(target)
-        return true
+        return false
       end
       Toast.makeText(activity, "仅支持 HTTP/HTTPS 网页链接", Toast.LENGTH_SHORT).show()
       return true
@@ -2052,12 +1954,26 @@ openLocalBrowser = function(url)
         end
       end,
       onReceivedError = function(view, request, error)
-        local mainFrame = false
-        pcall(function() mainFrame = request.isForMainFrame() end)
+        local mainFrame = true
+        if type(request) ~= "number" then
+          mainFrame = false
+          pcall(function() mainFrame = request.isForMainFrame() end)
+        end
         if mainFrame then
           pcall(function() progress.setVisibility(View.GONE) end)
           pcall(function() titleTv.setText("加载失败") end)
-          Toast.makeText(activity, "页面加载失败，请检查网络或代理设置", Toast.LENGTH_SHORT).show()
+          local code = errCodeOf(error)
+          local cfg = readProxyConfig()
+          local proxyTip = (cfg and cfg.enabled and cfg.host ~= "") and "（已启用自定义代理，若代理不可用请在设置中关闭）" or ""
+          Toast.makeText(activity, "页面加载失败" .. (code ~= "" and ("(" .. code .. ")") or "") .. "，请检查网络" .. proxyTip, Toast.LENGTH_LONG).show()
+        end
+      end,
+      onReceivedSslError = function(view, handler, error)
+        local cfg = readProxyConfig()
+        if cfg and cfg.enabled and cfg.host ~= "" then
+          pcall(function() handler.proceed() end)
+        else
+          pcall(function() handler.cancel() end)
         end
       end,
     }
@@ -3313,8 +3229,8 @@ local function addFeedbackEntry(parent)
   end
 end
 
--- 设置页：开源信息卡片（展示本应用使用的开源技术，不含外链）
-local function addOpenSourceEntry(parent)
+-- 关于页：MIT 许可证卡片
+local function addLicenseEntry(parent)
   local card = makeCard(24)
   local inner = LinearLayout(activity)
   inner.setOrientation(1)
@@ -3339,14 +3255,14 @@ local function addOpenSourceEntry(parent)
   head.addView(col, clp)
 
   local title = TextView(activity)
-  title.setText("开源")
+  title.setText("MIT许可证")
   title.setTextSize(15)
   title.setTextColor(Color.parseColor(C.onSurface))
   title.getPaint().setFakeBoldText(true)
   col.addView(title)
 
   local desc = TextView(activity)
-  desc.setText("本应用使用的开源技术")
+  desc.setText("本项目以 MIT 协议开源")
   desc.setTextSize(11)
   desc.setTextColor(Color.parseColor(C.onSurfaceVar))
   local dlp = LinearLayout.LayoutParams(-2, -2)
@@ -3354,10 +3270,78 @@ local function addOpenSourceEntry(parent)
   col.addView(desc, dlp)
 
   local items = {
-    "Fusion App · 应用构建框架",
-    "AndroLua / Lua · 脚本运行环境",
-    "Material Design Icons · 矢量图标",
-    "Android WebView · 网页内嵌",
+    "可自由使用、复制、修改、合并、发布与分发本软件；",
+    "使用或分发时须保留版权声明与许可声明；",
+    "软件按「原样」提供，不作任何明示或默示担保。",
+  }
+  for i = 1, #items do
+    local line = TextView(activity)
+    line.setText("• " .. items[i])
+    line.setTextSize(12)
+    line.setTextColor(Color.parseColor(C.onSurfaceVar))
+    local llp = LinearLayout.LayoutParams(-1, -2)
+    llp.topMargin = dp(6)
+    inner.addView(line, llp)
+  end
+
+  local copy = TextView(activity)
+  copy.setText("Copyright (c) 2026 dajieyu")
+  copy.setTextSize(11)
+  copy.setTextColor(Color.parseColor(C.iconMuted))
+  local clp2 = LinearLayout.LayoutParams(-1, -2)
+  clp2.topMargin = dp(10)
+  inner.addView(copy, clp2)
+
+  local lp = LinearLayout.LayoutParams(-1, -2)
+  lp.topMargin = dp(16)
+  parent.addView(card, lp)
+end
+
+-- 关于页：免责声明卡片
+local function addDisclaimerEntry(parent)
+  local card = makeCard(24)
+  local inner = LinearLayout(activity)
+  inner.setOrientation(1)
+  inner.setPadding(dp(18), dp(16), dp(18), dp(16))
+  card.addView(inner, FrameLayout.LayoutParams(-1, -2))
+
+  local head = LinearLayout(activity)
+  head.setOrientation(0)
+  head.setGravity(Gravity.CENTER_VERTICAL)
+  inner.addView(head, LinearLayout.LayoutParams(-1, -2))
+
+  local iconWrap = LinearLayout(activity)
+  iconWrap.setGravity(Gravity.CENTER)
+  iconWrap.setBackground(drawable(C.badgeBg, 100))
+  head.addView(iconWrap, LinearLayout.LayoutParams(dp(46), dp(46)))
+  addIcon(iconWrap, "description", 22, C.primary)
+
+  local col = LinearLayout(activity)
+  col.setOrientation(1)
+  local clp = LinearLayout.LayoutParams(0, -2, 1)
+  clp.leftMargin = dp(14)
+  head.addView(col, clp)
+
+  local title = TextView(activity)
+  title.setText("免责声明")
+  title.setTextSize(15)
+  title.setTextColor(Color.parseColor(C.onSurface))
+  title.getPaint().setFakeBoldText(true)
+  col.addView(title)
+
+  local desc = TextView(activity)
+  desc.setText("使用前请仔细阅读")
+  desc.setTextSize(11)
+  desc.setTextColor(Color.parseColor(C.onSurfaceVar))
+  local dlp = LinearLayout.LayoutParams(-2, -2)
+  dlp.topMargin = dp(3)
+  col.addView(desc, dlp)
+
+  local items = {
+    "本项目为个人开源作品，与 VRChat Inc. 无官方关联。",
+    "本应用不提供任何官方账号注册、代注册或账号交易服务。",
+    "应用内链接指向第三方网页，其内容与可用性由第三方负责，访问可能需要网络代理工具。",
+    "使用本项目产生的任何后果由使用者自行承担。",
   }
   for i = 1, #items do
     local line = TextView(activity)
@@ -3409,7 +3393,7 @@ local function addAboutEntry(parent)
   mid.addView(title)
 
   local desc = TextView(activity)
-  desc.setText("代注册 · 检查更新 · 意见反馈 · 开源")
+  desc.setText("代注册 · 检查更新 · 意见反馈 · 许可证 · 免责声明")
   desc.setTextSize(11)
   desc.setTextColor(Color.parseColor(C.onSurfaceVar))
   local dlp = LinearLayout.LayoutParams(-2, -2)
@@ -3430,23 +3414,27 @@ local function addAboutEntry(parent)
     local opts = {
       title = "关于",
       sub = "代注册",
+      heroTitle = "代注册须知",
       extra = function(content)
-        addSectionHeader(content, "检查更新", C.primary)
         addUpdateEntry(content)
 
-        addSectionHeader(content, "意见反馈", C.primary)
         addFeedbackEntry(content)
 
-        addSectionHeader(content, "开源", C.primary)
-        addOpenSourceEntry(content)
+        addLicenseEntry(content)
 
-        addSectionHeader(content, "技术支持", C.primary)
         local techCard = makeCard(20)
         local techInner = LinearLayout(activity)
         techInner.setOrientation(1)
         techInner.setPadding(dp(16), dp(14), dp(16), dp(14))
         techCard.addView(techInner, FrameLayout.LayoutParams(-1, -2))
-        local names = { "超级小爱", "Qoder CN", "大肥鱼" }
+        local techTitle = TextView(activity)
+        techTitle.setText("技术支持")
+        techTitle.setTextSize(14)
+        techTitle.setTextColor(Color.parseColor(C.primary))
+        techTitle.getPaint().setFakeBoldText(true)
+        techTitle.setGravity(Gravity.CENTER)
+        techInner.addView(techTitle, LinearLayout.LayoutParams(-1, -2))
+        local names = { "超级小爱", "Qoder CN", "WorkBuddy" }
         for i = 1, #names do
           if i > 1 then
             local div = View(activity)
@@ -3461,10 +3449,14 @@ local function addAboutEntry(parent)
           ntv.setTextColor(Color.parseColor(C.onSurface))
           ntv.setGravity(Gravity.CENTER)
           local nlp = LinearLayout.LayoutParams(-1, -2)
-          if i > 1 then nlp.topMargin = dp(10) end
+          nlp.topMargin = dp(i == 1 and 12 or 10)
           techInner.addView(ntv, nlp)
         end
-        content.addView(techCard, LinearLayout.LayoutParams(-1, -2))
+        local techlp = LinearLayout.LayoutParams(-1, -2)
+        techlp.topMargin = dp(16)
+        content.addView(techCard, techlp)
+
+        addDisclaimerEntry(content)
       end,
     }
     openDetail(regItem, regGroup, opts)
