@@ -1,0 +1,69 @@
+name: Restore 0.0.63 binaries and release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  restore_and_release:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode binaries, commit, create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PYCODE'
+          import base64, os, json, urllib.request, urllib.parse, subprocess
+          mapping = {
+            '.assets/apk.b64': 'release/VRC快捷_0.0.63.APK',
+            '.assets/zip.b64': 'release/VRC快捷_0.0.63.zip',
+            '.assets/fap.b64': 'release/VRC快捷_0.0.63.fap',
+            '.assets/icon.b64': 'src/icon.png',
+          }
+          apk = None
+          for src, dst in mapping.items():
+            if os.path.exists(src):
+              with open(src) as f:
+                raw = base64.b64decode(f.read().strip())
+              os.makedirs(os.path.dirname(dst), exist_ok=True)
+              with open(dst, 'wb') as f:
+                f.write(raw)
+              if dst.endswith('.APK'):
+                apk = raw
+              os.remove(src)
+          if os.path.isdir('.assets') and not os.listdir('.assets'):
+            os.rmdir('.assets')
+          subprocess.run(['git','config','user.name','github-actions[bot]'], check=True)
+          subprocess.run(['git','config','user.email','github-actions[bot]@users.noreply.github.com'], check=True)
+          subprocess.run(['git','add','-A'], check=True)
+          p = subprocess.run(['git','diff','--cached','--quiet'])
+          if p.returncode != 0:
+            subprocess.run(['git','commit','-m','chore: restore 0.0.63 release binaries [skip ci]'], check=True)
+            subprocess.run(['git','push'], check=True)
+          api = 'https://api.github.com/repos/dajieyu/vrc-kuaijie'
+          token = os.environ['GH_TOKEN']
+          def req(method, url, data=None, ctype='application/json'):
+            headers = {'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json',
+                       'Content-Type':ctype,'User-Agent':'release-bot'}
+            r = urllib.request.Request(url, data=data, method=method, headers=headers)
+            with urllib.request.urlopen(r, timeout=120) as resp:
+              body = resp.read()
+              return json.loads(body.decode()) if body else {}
+          try:
+            rel = req('GET', api + '/releases/tags/v0.0.63')
+          except Exception:
+            rel = req('POST', api + '/releases', json.dumps({
+              'tag_name':'v0.0.63','name':'VRC快捷 v0.0.63',
+              'body':'右上角跳转图标改为枚举系统浏览器并显式指定浏览器包名直接跳转，避免 play.google.com 被应用商店抢占；清理已废弃的内嵌网页缓存诊断代码。完整 Lua 源码见 src/，Fusion App 工程包见 release/VRC快捷_0.0.63.fap。'
+            }).encode())
+          upload_url = rel['upload_url'].split('{')[0]
+          # 删除同名旧资产再上传（幂等）
+          for a in req('GET', api + '/releases/' + str(rel['id']) + '/assets'):
+            if a['name'] == 'VRCKuaijie_0.0.63.apk':
+              req('DELETE', api + '/releases/assets/' + str(a['id']))
+          if apk:
+            req('POST', upload_url + '?name=VRCKuaijie_0.0.63.apk', apk, 'application/vnd.android.package-archive')
+          print('RELEASE_AND_ASSET_OK')
+          PYCODE
